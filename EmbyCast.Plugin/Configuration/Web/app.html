@@ -122,7 +122,11 @@
          dashboard page down indefinitely. With 10 or fewer entries the list's natural height
          stays under this cap, so no scrollbar appears at all - it only kicks in once there's
          enough content to need it. Adjust this one value to show more/fewer before scrolling. */
-      .history-list { max-height:640px; overflow-y:auto; padding-right:.4em; }
+      .history-list { max-height:640px; overflow-y:auto; padding-right:.4em; scrollbar-gutter:stable; }
+      /* Same width as the entries below: reserves the list's scrollbar gutter + padding. */
+      .history-status-wrap { overflow-y:auto; padding-right:.4em; scrollbar-gutter:stable; }
+      .history-status-wrap .bcm-status { margin:0 0 .8em 0; }
+      .history-item-note { margin:.2em 0 .6em 0; padding:.45em .8em; font-size:.82em; }
       .bcm-history-item { border:1px solid var(--bcm-border); border-radius:6px; padding:.75em 1em; margin-bottom:.6em; background:rgba(0,0,0,0.15); }
       .bcm-history-head { display:flex; justify-content:space-between; align-items:flex-start; gap:1em; margin-bottom:.3em; }
       .bcm-history-tag { font-size:.72em; padding:.15em .55em; border-radius:99px; background:hsla(var(--bcm-accent-h), var(--bcm-accent-s), var(--bcm-accent-l), 0.2); color:var(--bcm-accent-2); border:1px solid hsla(var(--bcm-accent-h), var(--bcm-accent-s), var(--bcm-accent-l), 0.4); margin-right:.4em; }
@@ -131,6 +135,9 @@
       .bcm-badge.pending { background:rgba(180,140,0,0.18); color:#e0b830; border:1px solid rgba(180,140,0,0.35); }
       .bcm-badge.failed { background:rgba(180,30,30,0.2); color:#ff6b6b; border:1px solid rgba(180,30,30,0.4); }
       .bcm-badge.expired { background:rgba(128,128,128,0.2); color:#b8b8b8; border:1px solid rgba(128,128,128,0.4); }
+      .bcm-badge-x { background:none; border:none; color:#e53935; font:inherit; font-weight:700; font-size:1.3em; line-height:1; padding:0 0 0 .35em; margin:0; cursor:pointer; vertical-align:baseline; }
+      .bcm-badge-x:hover { color:#ff1744; transform:scale(1.15); }
+      .bcm-light-bg .bcm-badge-x { color:#d32f2f; }
       .bcm-dismiss { font-size:.75em; color:inherit; opacity:.55; background:none; border:1px solid var(--bcm-border); border-radius:4px; padding:.2em .6em; cursor:pointer; }
       .bcm-inline-note { font-size:.8em; opacity:.55; margin-top:.3em; }
       /* Display choice (dialog vs. short pop-up) - two selectable cards */
@@ -186,6 +193,28 @@
         margin:.5em 0 0 1.9em; padding:.6em .8em; background:hsla(var(--bcm-accent-h), var(--bcm-accent-s), var(--bcm-accent-l), 0.08); border:1px solid hsla(var(--bcm-accent-h), var(--bcm-accent-s), var(--bcm-accent-l), 0.25); border-radius:6px;
       }
       .webonly-note svg { width:14px; height:14px; stroke:var(--bcm-accent-2); fill:none; stroke-width:2; flex:none; margin-top:.15em; }
+      .webonly-note.hold-note { margin:.9em 0 0 0; }
+      /* Welcome Message - status per user */
+      .welcome-users { margin-top:1.6em; padding-top:1.1em; border-top:1px dashed var(--bcm-border); }
+      .welcome-users-head { display:flex; justify-content:space-between; align-items:center; gap:1em; flex-wrap:wrap; margin-bottom:.6em; }
+      .welcome-users > summary { cursor:pointer; list-style:none; display:flex; align-items:center; gap:.5em; }
+      .welcome-users > summary::-webkit-details-marker { display:none; }
+      .welcome-users > summary::before { content:''; width:0; height:0; border-style:solid; border-width:.35em 0 .35em .55em; border-color:transparent transparent transparent currentColor; opacity:.7; transition:transform .15s; }
+      .welcome-users[open] > summary::before { transform:rotate(90deg); }
+      .welcome-users > summary h3 { margin:0; font-size:1em; }
+      .welcome-users[open] > summary { margin-bottom:.4em; }
+      .welcome-users-search { width:100%; max-width:20em; box-sizing:border-box; margin-bottom:.6em; }
+      .welcome-users-list { max-height:320px; overflow-y:auto; border:1px solid var(--bcm-border); border-radius:4px; padding:.3em .7em; }
+      .welcome-user-row { display:grid; grid-template-columns:minmax(6em,1fr) 19em 8.5em 10em; align-items:center; gap:.6em; padding:.4em 0; border-bottom:1px solid var(--bcm-border); font-size:.9em; }
+      .welcome-user-row:last-child { border-bottom:none; }
+      .welcome-user-row .bcm-badge { justify-self:start; margin:0; }
+      .welcome-user-row .welcome-user-action { justify-self:end; }
+      .welcome-user-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .welcome-user-when { font-size:.8em; opacity:.6; }
+      @media (max-width:700px) {
+        .welcome-user-row { grid-template-columns:minmax(0,1fr) auto; }
+        .welcome-user-row .welcome-user-when { grid-column:1; }
+      }
 
       /* Scheduled Cleanup */
       .storage-box { display:flex; flex-wrap:wrap; gap:.3em 1.2em; font-size:.82em; opacity:.85; background:rgba(0,0,0,0.12); border-radius:6px; padding:.7em .9em; margin-bottom:1.3em; }
@@ -470,6 +499,10 @@
             <span class="bcm-refresh-link manage-groups-link" data-i18n="manageGroupsLink">&#9998; Manage groups</span>
           </div>
           <div class="bcm-userlist instant-userlist"></div>
+          <div class="webonly-note hold-note">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.3" r=".4" style="fill:var(--bcm-accent-2)" stroke="none"/></svg>
+            <span data-i18n="noteHoldPopups">Short pop-ups, and every message to "Emby for Android TV" (it shows all messages as a pop-up), are only shown right away if the app is clearly in use - something is playing, the user is clicking around, or just marked something as watched / favorite or rated it. Otherwise they are kept and shown as soon as that happens, or at the next login: a pop-up arriving while the app is in the background is gone before anyone looks. Dialogs to other apps go out right away, they stay on screen until "Got it" is pressed.</span>
+          </div>
         </div>
 
         <div class="bcm-btnrow">
@@ -524,6 +557,10 @@
             <span class="bcm-refresh-link manage-groups-link" data-i18n="manageGroupsLink">&#9998; Manage groups</span>
           </div>
           <div class="bcm-userlist scheduled-userlist"></div>
+          <div class="webonly-note hold-note">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.3" r=".4" style="fill:var(--bcm-accent-2)" stroke="none"/></svg>
+            <span data-i18n="noteHoldPopups">Short pop-ups, and every message to "Emby for Android TV" (it shows all messages as a pop-up), are only shown right away if the app is clearly in use - something is playing, the user is clicking around, or just marked something as watched / favorite or rated it. Otherwise they are kept and shown as soon as that happens, or at the next login: a pop-up arriving while the app is in the background is gone before anyone looks. Dialogs to other apps go out right away, they stay on screen until "Got it" is pressed.</span>
+          </div>
         </div>
 
         <div class="bcm-btnrow">
@@ -822,6 +859,18 @@
           </div>
         </div>
         <div class="bcm-status welcome-mark-status"></div>
+
+        <details class="welcome-users">
+          <summary><h3 data-i18n="welcomeUsersTitle">Welcome status per user</h3></summary>
+          <div class="welcome-users-head">
+            <span></span>
+            <span class="bcm-refresh-link welcome-users-refresh" data-i18n="refreshUsers">&#8635; Refresh user list</span>
+          </div>
+          <input type="search" class="welcome-users-search" data-i18n-placeholder="placeholderSearchUsers" placeholder="Search users..." />
+          <div class="welcome-users-list"></div>
+          <p class="bcm-inline-note" data-i18n="noteWelcomeUsers">Reset: the user receives the welcome message again at their next login (if it is enabled). Mark as welcomed: the user won't receive it.</p>
+          <div class="bcm-status welcome-users-status"></div>
+        </details>
       </div>
       </div>
 
@@ -835,8 +884,8 @@
             <span class="bcm-refresh-link history-clear-all" data-i18n="clearAllHistory">&#10005; Discard all</span>
           </div>
         </div>
-        <p class="bcm-desc" data-i18n="historyDesc">Every message this plugin has sent, with per-user delivery status. Green = delivered, yellow = pending (offline, will be delivered at next login), red = failed, grey = expired (not delivered in time).</p>
-        <div class="bcm-status history-status"></div>
+        <p class="bcm-desc" data-i18n="historyDesc">Every message this plugin has sent, with per-user delivery status. Green = delivered, yellow = kept (user offline, or the app wasn't in use - shown at the next login or once the app is in use; × cancels it for that user), red = failed, grey = expired (not delivered in time) or cancelled.</p>
+        <div class="history-status-wrap"><div class="bcm-status history-status"></div></div>
         <div class="history-list"></div>
       </div>
       </div>

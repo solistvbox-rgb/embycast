@@ -22,7 +22,7 @@
          (Emby itself caches config.html/config.js keyed by the SERVER version only - that's
          why the shell exists, see Configuration/Web/config.js.) -->
     <VersionPrefix>1.4.0</VersionPrefix>
-    <VersionSuffix>beta.1</VersionSuffix>
+    <VersionSuffix>beta.2</VersionSuffix>
     <Version Condition="'$(VersionSuffix)' == ''">$(VersionPrefix)</Version>
     <Version Condition="'$(VersionSuffix)' != ''">$(VersionPrefix)-$(VersionSuffix)</Version>
     <AssemblyVersion>$(VersionPrefix).0</AssemblyVersion>

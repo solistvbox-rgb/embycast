@@ -170,7 +170,7 @@ namespace EmbyCast.Plugin.Services
                     var own = digest.FilterForUser(user);
                     if (!own.IsEmpty) return _mediaNews.ToMessageText(own, config.Language);
                     return config.MediaNewsSkipWhenEmpty ? null : noNewsText;
-                }).ConfigureAwait(false);
+                }, holdUnlessInUse: true).ConfigureAwait(false);
 
             _logger.Info("EmbyCast: auto media-news sent ({0} movie(s), {1} show(s), {2} episode(s)) - {3} delivered, {4} pending, {5} failed, {6} user(s) with nothing accessible skipped.",
                 digest.Movies.Count, digest.Series.Count, digest.Episodes.Count, outcome.Delivered, outcome.Pending, outcome.Failed, outcome.NoContent);

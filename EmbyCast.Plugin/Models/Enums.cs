@@ -23,7 +23,10 @@ namespace EmbyCast.Plugin.Models
         Failed,
         /// <summary>Was kept for offline delivery but not delivered before the Scheduled Cleanup
         /// deadline (OfflineMessageMaxAgeDays) - removed from the queue, never delivered.</summary>
-        Expired
+        Expired,
+        /// <summary>Was kept, but the admin cancelled the delivery to this user in Status &amp;
+        /// History - removed from the queue, never delivered.</summary>
+        Cancelled
     }
 
     /// <summary>Where a history entry originated from - purely informational, used for

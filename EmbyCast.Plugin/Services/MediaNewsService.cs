@@ -351,7 +351,12 @@ namespace EmbyCast.Plugin.Services
         /// </summary>
         private static string FormatEpisodeLine(BaseItem item, string template)
         {
-            var seriesItem = item.Parent?.Parent ?? item.Parent;
+            // Normally Episode -> Season -> Series, but episodes stored directly in the series
+            // folder (no season folder) have the series as their parent - two levels up would
+            // then be the library folder. So walk up to the item that actually is the series.
+            var seriesItem = item.Parent;
+            while (seriesItem != null && seriesItem.GetType().Name != "Series") seriesItem = seriesItem.Parent;
+            if (seriesItem == null) seriesItem = item.Parent?.Parent ?? item.Parent;
             var seriesName = TextFormatting.CollapseDuplicateYear(
                 TextFormatting.NormalizeMessageText(seriesItem?.Name ?? item.Name));
             var seriesYear = seriesItem?.ProductionYear;

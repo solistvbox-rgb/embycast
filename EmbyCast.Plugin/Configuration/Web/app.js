@@ -65,6 +65,7 @@ define(['baseView'], function (BaseView) {
             msgConfirmDeleteSystem: 'Delete the System Message "{0}"?',
             msgSystemTestSent: 'Test sent to {0} administrator(s).',
             msgSystemTestNobody: 'Test not shown - none of the selected administrators has an active Emby session right now.',
+            msgSystemTestRejected: 'Test not shown - the active Emby sessions of the selected administrators did not accept the message.',
             msgSystemNeedName: 'Please enter a name.',
             msgSystemNeedEvent: 'Please select at least one event.',
             msgSystemNeedAdmin: 'Please select at least one administrator.',
@@ -93,7 +94,20 @@ define(['baseView'], function (BaseView) {
             noteOfflineDelivery: 'Keep messages for users who are not online (recipients "All users" or "Selected users & groups") and deliver them at their next login. Kept messages are deleted after the number of days set in the "Scheduled Cleanup" tile (default: 7) and then recorded as "Expired". When switched off, such messages are recorded as "Failed" in Status & History. "Active users", Timer & Server Countdown and System Message never keep messages for later.',
             btnSaveSettings: 'Save Settings',
             msgSettingsSaved: 'Settings saved.',
-            historyDesc: 'Every message this plugin has sent, with per-user delivery status. Green = delivered, yellow = pending (offline, will be delivered at next login), red = failed, grey = expired (not delivered in time).',
+            historyDesc: 'Every message this plugin has sent, with per-user delivery status. Green = delivered, yellow = kept (user offline, or the app wasn\'t in use - shown at the next login or once the app is in use; × cancels it for that user), red = failed, grey = expired (not delivered in time) or cancelled.',
+            noteHoldPopups: 'Short pop-ups, and every message to "Emby for Android TV" (it shows all messages as a pop-up), are only shown right away if the app is clearly in use - something is playing, the user is clicking around, or just marked something as watched / favorite or rated it. Otherwise they are kept and shown as soon as that happens, or at the next login: a pop-up arriving while the app is in the background is gone before anyone looks. Dialogs to other apps go out right away, they stay on screen until "Got it" is pressed.',
+            welcomeUsersTitle: 'Welcome status per user',
+            placeholderSearchUsers: 'Search users...',
+            noteWelcomeUsers: 'Reset: the user receives the welcome message again at their next login (if it is enabled). Mark as welcomed: the user won\'t receive it.',
+            welcomeStatusShown: 'Shown',
+            welcomeStatusHeld: 'Kept - shown once the app is in use',
+            welcomeStatusSent: 'Sent',
+            welcomeStatusMarked: 'Marked as welcomed (nothing sent)',
+            welcomeStatusWelcomed: 'Welcomed',
+            welcomeStatusNone: 'Not welcomed yet',
+            btnWelcomeReset: 'Reset',
+            btnWelcomeMark: 'Mark as welcomed',
+            welcomeUsersEmpty: 'No users found.',
 
             labelHeader: 'Header',
             labelMessage: 'Message',
@@ -248,9 +262,13 @@ define(['baseView'], function (BaseView) {
             msgNoDeliveries: 'No deliveries yet',
             msgPendingOffline: 'offline / pending',
             statusDelivered: 'Delivered',
-            statusPending: 'Pending (offline)',
+            statusPending: 'Kept',
             statusFailed: 'Failed',
             statusExpired: 'Expired',
+            statusCancelled: 'Cancelled',
+            titleCancelDelivery: 'Cancel the delivery to this user',
+            msgConfirmCancelDelivery: 'Cancel the delivery to {0}? Everyone else still gets the message.',
+            msgDeliveryCancelled: 'Delivery to {0} cancelled.',
             nowPlayingPrefix: 'Now playing: ',
             errorPrefix: 'Error: ',
 
@@ -698,6 +716,19 @@ define(['baseView'], function (BaseView) {
             });
         }
 
+        // An open Media News preview was built in the previous language - close it and build it
+        // again (the main preview asks the server, which writes "New Movies:" etc. in the new
+        // language; the auto-send preview is built here).
+        function rebuildOpenPreviews() {
+            [['.medianews-preview-btn', '.medianews-preview'], ['.medianews-auto-preview-btn', '.medianews-auto-preview']].forEach(function (pair) {
+                var btn = view.querySelector(pair[0]);
+                var box = view.querySelector(pair[1]);
+                if (!btn || !box || box.dataset.shown !== '1') return;
+                setPreviewShown(btn, box, false);
+                btn.click();
+            });
+        }
+
         function applyLanguage(newLang) {
             swapDefaultFieldTexts(currentLang, newLang);
             currentLang = newLang;
@@ -725,6 +756,8 @@ define(['baseView'], function (BaseView) {
             renderInstalledVersion();
             renderReleaseNotesButton();
             if (sysmsgLoaded) renderSystemList();
+            renderWelcomeUsers();
+            rebuildOpenPreviews();
             if (currentSection) {
                 view.querySelector('#bcmDetailTitle').textContent = t(TILE_TITLE_I18N[currentSection]);
                 updateBackLinkLabel();
@@ -2733,6 +2766,7 @@ define(['baseView'], function (BaseView) {
                 btn.disabled = false;
                 showStatus(statusEl, fmt('msgExistingUsersMarked', (result && result.Count) || 0), 'ok');
                 renderMarkExistingLastRun(result && result.LastRunUtc, result && result.Count);
+                loadWelcomeUsers();
             }, function (err) {
                 btn.disabled = false;
                 showStatus(statusEl, t('errorPrefix') + (err && (err.statusText || err.status) || 'unknown'), 'err');
@@ -2756,6 +2790,7 @@ define(['baseView'], function (BaseView) {
                     btn.disabled = false;
                     showStatus(statusEl, fmt('msgExistingUsersUnmarked', (result && result.Count) || 0), 'ok');
                     renderUnmarkExistingLastRun(result && result.LastRunUtc, result && result.Count);
+                    loadWelcomeUsers();
                     if (pluginConfig) pluginConfig.WelcomeMessageEnabled = false;
                     view.querySelector('.welcome-enabled').checked = false;
                     renderTileBadges();
@@ -2765,6 +2800,69 @@ define(['baseView'], function (BaseView) {
                 });
             });
         });
+
+        // Welcome status per user (EmbyCast/Welcome/Users) with a Reset / Mark as welcomed
+        // button per row. Status values: see MessageStore.WelcomeState.
+        var welcomeUsers = null;
+        var WELCOME_STATUS = {
+            Shown: { key: 'welcomeStatusShown', badge: 'delivered' },
+            Held: { key: 'welcomeStatusHeld', badge: 'pending' },
+            Sent: { key: 'welcomeStatusSent', badge: 'delivered' },
+            Marked: { key: 'welcomeStatusMarked', badge: 'expired' },
+            Welcomed: { key: 'welcomeStatusWelcomed', badge: 'delivered' },
+            None: { key: 'welcomeStatusNone', badge: 'failed' }
+        };
+
+        function renderWelcomeUsers() {
+            var el = view.querySelector('.welcome-users-list');
+            if (!el || !welcomeUsers) return;
+            var q = (view.querySelector('.welcome-users-search').value || '').trim().toLowerCase();
+            var rows = welcomeUsers.filter(function (u) { return !q || (u.Name || '').toLowerCase().indexOf(q) >= 0; });
+            if (rows.length === 0) {
+                el.innerHTML = '<p style="opacity:.35;font-size:.85em;margin:.4em 0;">' + esc(t('welcomeUsersEmpty')) + '</p>';
+                return;
+            }
+            el.innerHTML = rows.map(function (u) {
+                var st = WELCOME_STATUS[u.Status] || WELCOME_STATUS.None;
+                var welcomed = u.Status !== 'None';
+                return '<div class="welcome-user-row">' +
+                    '<span class="welcome-user-name">' + esc(u.Name || u.UserId) + '</span>' +
+                    '<span class="bcm-badge ' + st.badge + '">' + esc(t(st.key)) + '</span>' +
+                    '<span class="welcome-user-when">' + (u.AtUtc ? esc(formatDateNoSeconds(u.AtUtc)) : '') + '</span>' +
+                    '<button type="button" class="bcm-dismiss welcome-user-action" data-id="' + esc(u.UserId) + '" data-action="' + (welcomed ? 'Reset' : 'Mark') + '">' +
+                    esc(t(welcomed ? 'btnWelcomeReset' : 'btnWelcomeMark')) + '</button>' +
+                    '</div>';
+            }).join('');
+        }
+
+        function loadWelcomeUsers() {
+            ajax('GET', 'EmbyCast/Welcome/Users').then(function (result) {
+                welcomeUsers = Array.isArray(result) ? result : [];
+                renderWelcomeUsers();
+            }, function (err) {
+                showStatus(view.querySelector('.welcome-users-status'), t('errorPrefix') + (err && (err.statusText || err.status) || 'unknown'), 'err');
+            });
+        }
+
+        view.querySelector('.welcome-users-search').addEventListener('input', renderWelcomeUsers);
+        view.querySelector('.welcome-users-refresh').addEventListener('click', loadWelcomeUsers);
+        view.querySelector('.welcome-users-list').addEventListener('click', function (e) {
+            var btn = e.target.closest('.welcome-user-action');
+            if (!btn) return;
+            btn.disabled = true;
+            ajax('POST', 'EmbyCast/Welcome/User', { UserId: btn.getAttribute('data-id'), Action: btn.getAttribute('data-action') }).then(function (result) {
+                if (result && result.Error) {
+                    btn.disabled = false;
+                    showStatus(view.querySelector('.welcome-users-status'), t('errorPrefix') + result.Error, 'err');
+                    return;
+                }
+                loadWelcomeUsers();
+            }, function (err) {
+                btn.disabled = false;
+                showStatus(view.querySelector('.welcome-users-status'), t('errorPrefix') + (err && (err.statusText || err.status) || 'unknown'), 'err');
+            });
+        });
+        loadWelcomeUsers();
 
         // ---------------- history ----------------
 
@@ -2788,6 +2886,10 @@ define(['baseView'], function (BaseView) {
             });
         }
 
+        // Confirmation shown inside one history entry (cancelled delivery, see the x on a kept
+        // badge) - kept across the list re-render until it expires like any other status.
+        var historyNote = null;
+
         function renderHistory(items) {
             var el = view.querySelector('.history-list');
             var active = (items || []).filter(function (h) { return h.Active; });
@@ -2802,10 +2904,14 @@ define(['baseView'], function (BaseView) {
                 var badges = '';
                 keys.forEach(function (uid) {
                     var rec = deliveries[uid];
-                    var statusClass = rec.Status === 'Delivered' ? 'delivered' : (rec.Status === 'Pending' ? 'pending' : (rec.Status === 'Expired' ? 'expired' : 'failed'));
-                    var statusText = rec.Status === 'Delivered' ? t('statusDelivered') : (rec.Status === 'Pending' ? t('statusPending') : (rec.Status === 'Expired' ? t('statusExpired') : t('statusFailed')));
+                    var statusClass = rec.Status === 'Delivered' ? 'delivered' : (rec.Status === 'Pending' ? 'pending' : (rec.Status === 'Expired' || rec.Status === 'Cancelled' ? 'expired' : 'failed'));
+                    var statusText = rec.Status === 'Delivered' ? t('statusDelivered') : (rec.Status === 'Pending' ? t('statusPending') : (rec.Status === 'Expired' ? t('statusExpired') : (rec.Status === 'Cancelled' ? t('statusCancelled') : t('statusFailed'))));
                     var tooltip = statusText + (rec.Note === 'UserDeleted' ? ' - ' + t('noteUserDeleted') : '');
-                    badges += '<span class="bcm-badge ' + statusClass + '" title="' + esc(tooltip) + '">' + esc(rec.Username) + '</span>';
+                    // Kept deliveries can be cancelled per user (x) - see MessageStore.CancelDelivery.
+                    var cancelX = rec.Status === 'Pending'
+                        ? '<button type="button" class="bcm-badge-x" data-uid="' + esc(uid) + '" data-name="' + esc(rec.Username) + '" title="' + esc(t('titleCancelDelivery')) + '">&times;</button>'
+                        : '';
+                    badges += '<span class="bcm-badge ' + statusClass + '" title="' + esc(tooltip) + '">' + esc(rec.Username) + cancelX + '</span>';
                 });
                 if (keys.length === 0) {
                     badges = '<span class="bcm-badge pending">' + esc(t('msgNoDeliveries')) + '</span>';
@@ -2825,12 +2931,30 @@ define(['baseView'], function (BaseView) {
                     // link is only added to the DOM for entries that actually overflow the
                     // collapsed height, so a short entry never shows a pointless "Show more" link.
                     '<div class="bcm-history-text collapsed">' + esc(h.Text) + '</div>' +
+                    (historyNote && historyNote.id === h.Id && Date.now() < historyNote.until
+                        ? '<div class="bcm-status ok history-item-note">' + esc(historyNote.text) + '</div>' : '') +
                     '<div style="margin-bottom:.5em;">' + badges + '</div>' +
                     '<button class="bcm-dismiss dismiss-history-btn">' + esc(t('msgDismiss')) + '</button>';
                 // Dismissing now also cancels any still-pending offline deliveries for this entry
                 // (see MessageStore.DismissHistory) - only prompt for confirmation when that's
                 // actually a real consequence here, so the common case (everything already
                 // delivered) stays a single click like before.
+                row.querySelectorAll('.bcm-badge-x').forEach(function (x) {
+                    x.addEventListener('click', function () {
+                        var name = x.getAttribute('data-name');
+                        confirmAction(fmt('msgConfirmCancelDelivery', name), function () {
+                            ajax('DELETE', 'EmbyCast/History/' + h.Id + '/Users/' + encodeURIComponent(x.getAttribute('data-uid'))).then(function () {
+                                historyNote = { id: h.Id, text: fmt('msgDeliveryCancelled', name), until: Date.now() + STATUS_AUTO_HIDE_MS };
+                                setTimeout(function () {
+                                    view.querySelectorAll('.history-item-note').forEach(function (n) {
+                                        if (!historyNote || Date.now() >= historyNote.until) n.remove();
+                                    });
+                                }, STATUS_AUTO_HIDE_MS + 50);
+                                loadHistory();
+                            });
+                        });
+                    });
+                });
                 row.querySelector('.dismiss-history-btn').addEventListener('click', function () {
                     confirmAction(t('msgConfirmDismissPending'), function () {
                         ajax('DELETE', 'EmbyCast/History/' + h.Id).then(function (result) {
@@ -3214,7 +3338,10 @@ define(['baseView'], function (BaseView) {
             ajax('POST', 'EmbyCast/SystemMessages/' + encodeURIComponent(entry.Id) + '/Test', { Language: currentLang }).then(function (result) {
                 if (result && result.Error) { showStatus(statusEl, t('errorPrefix') + result.Error, 'err'); return; }
                 var delivered = (result && result.Delivered) || 0;
-                showStatus(statusEl, delivered > 0 ? fmt('msgSystemTestSent', delivered) : t('msgSystemTestNobody'), delivered > 0 ? 'ok' : 'err');
+                var failed = (result && result.Failed) || 0;
+                // Failed > 0: there were active sessions, but Emby didn't take the message there.
+                var nobodyKey = failed > 0 ? 'msgSystemTestRejected' : 'msgSystemTestNobody';
+                showStatus(statusEl, delivered > 0 ? fmt('msgSystemTestSent', delivered) : t(nobodyKey), delivered > 0 ? 'ok' : 'err');
             }, function (err) {
                 showStatus(statusEl, t('errorPrefix') + (err && (err.statusText || err.status) || 'unknown'), 'err');
             });

@@ -35,6 +35,8 @@ namespace EmbyCast.Plugin
 
         public MessageStore Store { get; }
         public DeliveryService Delivery { get; }
+        /// <summary>Whether an Emby app is clearly in use right now - fed by EmbyCastEntryPoint.</summary>
+        public ActivityTracker Activity { get; }
         public TimerService Timer { get; }
         public MediaNewsService MediaNews { get; }
         public SystemMessageService SystemMessages { get; }
@@ -51,7 +53,8 @@ namespace EmbyCast.Plugin
             _logger = new EmbyCastLogger(logManager.GetLogger(nameof(Plugin)));
 
             Store = new MessageStore(appPaths, logManager);
-            Delivery = new DeliveryService(applicationHost, Store, logManager, () => Configuration);
+            Activity = new ActivityTracker();
+            Delivery = new DeliveryService(applicationHost, Store, logManager, () => Configuration, Activity);
             Timer = new TimerService(Delivery, Store, applicationHost, logManager);
             MediaNews = new MediaNewsService(logManager);
             SystemMessages = new SystemMessageService(applicationHost, Store, Delivery, logManager);
