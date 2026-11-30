@@ -53,17 +53,20 @@ namespace EmbyCast.Plugin.Services
         private readonly MessageStore _store;
         private readonly EmbyCastLogger _logger;
         private readonly Func<PluginConfiguration> _getConfig;
+        private readonly ActivityTracker _activity;
 
         public DeliveryService(
             IServerApplicationHost appHost,
             MessageStore store,
             ILogManager logManager,
-            Func<PluginConfiguration> getConfig)
+            Func<PluginConfiguration> getConfig,
+            ActivityTracker activity)
         {
             _appHost = appHost;
             _store = store;
             _logger = new EmbyCastLogger(logManager.GetLogger(nameof(DeliveryService)));
             _getConfig = getConfig;
+            _activity = activity;
         }
 
         /// <summary>Client-name check behind Media News "Send only to web-browser sessions"
@@ -105,7 +108,16 @@ namespace EmbyCast.Plugin.Services
             // are skipped like with RecipientMode.Active), regardless of the Offline delivery
             // setting. Used by Timer & Server Countdown: a reminder delivered at a later login
             // ("5 minutes left") would long be out of date.
-            bool keepForOfflineUsers = true)
+            bool keepForOfflineUsers = true,
+            // true = a recipient whose app would show it as a short pop-up (toast message, or
+            // "Emby for Android TV", which shows every message as one) only gets it now if that
+            // app is clearly in use (see ActivityTracker) - a pop-up arriving while the app is in
+            // the background is gone before anyone looks. Otherwise it is held and shown as soon
+            // as one of their apps is clearly in use, or at their next login (independent of the
+            // Offline delivery setting). Dialogs to other apps go out right away: they stay on
+            // screen until "Got it" is pressed. Not used for Timer & Server Countdown and System
+            // Messages: a late reminder would be out of date.
+            bool holdUnlessInUse = false)
         {
             var outcome = new SendOutcome();
             try
@@ -186,14 +198,27 @@ namespace EmbyCast.Plugin.Services
                         {
                             if (group.Key.Length == 0)
                             {
-                                foreach (var session in group)
+                                foreach (var device in GroupByDevice(group))
                                 {
-                                    if (await TrySendToSessionAsync(sessionManager, session.Id, command).ConfigureAwait(false)) outcome.Delivered++;
+                                    if (await TrySendToDeviceAsync(sessionManager, device, command).ConfigureAwait(false)) outcome.Delivered++;
                                     else outcome.Failed++;
                                 }
                                 continue;
                             }
-                            await SendToUserSessionsAsync(sessionManager, group.Key, group.ToList(), command, deliveries, outcome).ConfigureAwait(false);
+                            var userSessions = group.ToList();
+                            List<SessionInfo> readyNow = null;
+                            var reachable = userSessions.Count(CanDisplayMessages);
+                            List<string> keptDevices = null;
+                            if (holdUnlessInUse && (reachable == 0 || SelectDevicesForNow(userSessions, liveSessions, isToast, out readyNow, out keptDevices) == 0))
+                            {
+                                offline.Add(HeldRecord(entry.Id, group.Key, normalizedHeader, normalizedText, timeoutMs, webOnly));
+                                deliveries.Add(PendingDelivery(group.Key, userSessions.Select(s => s.UserName).FirstOrDefault(n => !string.IsNullOrEmpty(n)) ?? group.Key));
+                                outcome.Pending++;
+                                continue;
+                            }
+                            await SendToUserSessionsAsync(sessionManager, group.Key, readyNow ?? userSessions, command, deliveries, outcome).ConfigureAwait(false);
+                            if (keptDevices != null && keptDevices.Count > 0)
+                                offline.Add(HeldRecord(entry.Id, group.Key, normalizedHeader, normalizedText, timeoutMs, webOnly, keptDevices));
                         }
                         return outcome;
                     }
@@ -240,9 +265,12 @@ namespace EmbyCast.Plugin.Services
                             continue;
                         }
 
-                        var activeSessionsForUser = liveSessions
+                        var allActiveForUser = liveSessions
                             .Where(s => s.IsActive && string.Equals(IdNormalization.Normalize(s.UserId), userId, StringComparison.OrdinalIgnoreCase))
                             .ToList();
+                        // Only sessions that can receive it right now (see CanDisplayMessages) - a
+                        // web tab without its live connection still shows up as active.
+                        var activeSessionsForUser = allActiveForUser.Where(CanDisplayMessages).ToList();
 
                         // IMPORTANT: the webOnly filter is applied here, BEFORE deciding whether this
                         // user counts as "has an active session" - not just at send time. A user whose
@@ -253,9 +281,28 @@ namespace EmbyCast.Plugin.Services
                             ? activeSessionsForUser.Where(IsWebSession).ToList()
                             : activeSessionsForUser;
 
-                        if (matchingSessionsForUser.Count > 0)
+                        List<SessionInfo> readyNow = null;
+                        List<string> keptDevices = null;
+                        if (matchingSessionsForUser.Count > 0 && holdUnlessInUse
+                            && SelectDevicesForNow(matchingSessionsForUser, liveSessions, isToast, out readyNow, out keptDevices) == 0)
                         {
-                            await SendToUserSessionsAsync(sessionManager, userId, matchingSessionsForUser, command, deliveries, outcome).ConfigureAwait(false);
+                            offline.Add(HeldRecord(entry.Id, userId, normalizedHeader, normalizedText, timeoutMs, webOnly));
+                            deliveries.Add(PendingDelivery(userId, LookupUsername(usernames, userId)));
+                            outcome.Pending++;
+                        }
+                        else if (matchingSessionsForUser.Count > 0)
+                        {
+                            await SendToUserSessionsAsync(sessionManager, userId, readyNow ?? matchingSessionsForUser, command, deliveries, outcome).ConfigureAwait(false);
+                            if (keptDevices != null && keptDevices.Count > 0)
+                                offline.Add(HeldRecord(entry.Id, userId, normalizedHeader, normalizedText, timeoutMs, webOnly, keptDevices));
+                        }
+                        else if (holdUnlessInUse && (webOnly ? allActiveForUser.Any(IsWebSession) : allActiveForUser.Count > 0))
+                        {
+                            // Online, but none of their apps can receive it right now: kept until
+                            // one of them can and is in use (or the next login), like a held pop-up.
+                            offline.Add(HeldRecord(entry.Id, userId, normalizedHeader, normalizedText, timeoutMs, webOnly));
+                            deliveries.Add(PendingDelivery(userId, LookupUsername(usernames, userId)));
+                            outcome.Pending++;
                         }
                         else if (!keepForOfflineUsers)
                         {
@@ -310,6 +357,48 @@ namespace EmbyCast.Plugin.Services
             return outcome;
         }
 
+        /// <summary>For holdUnlessInUse: the user's sessions on devices that can take the message
+        /// now - a dialog to an app that keeps dialogs on screen, or any app that is clearly in
+        /// use (see ActivityTracker). Returns how many sessions that is (0 = hold it).</summary>
+        private int SelectDevicesForNow(List<SessionInfo> userSessions, List<SessionInfo> liveSessions, bool isToast, out List<SessionInfo> ready)
+            => SelectDevicesForNow(userSessions, liveSessions, isToast, out ready, out _);
+
+        /// <summary>Same, plus the DeviceIds of the devices that can't take it now.</summary>
+        private int SelectDevicesForNow(List<SessionInfo> userSessions, List<SessionInfo> liveSessions, bool isToast, out List<SessionInfo> ready, out List<string> keptDeviceIds)
+        {
+            ready = new List<SessionInfo>();
+            keptDeviceIds = new List<string>();
+            var userId = IdNormalization.Normalize(userSessions.Select(s => s.UserId).FirstOrDefault());
+            var allOfUser = liveSessions
+                .Where(s => string.Equals(IdNormalization.Normalize(s.UserId), userId, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            foreach (var device in GroupByDevice(userSessions))
+            {
+                var popupOnly = isToast || IsSharedTvSession(device[0]);
+                if (!popupOnly || _activity == null || device.Any(s => _activity.IsClearlyInUse(s, allOfUser)))
+                    ready.AddRange(device);
+                else if (!string.IsNullOrEmpty(device[0].DeviceId))
+                    keptDeviceIds.Add(device[0].DeviceId);
+            }
+            return ready.Count;
+        }
+
+        private static OfflineMessageRecord HeldRecord(string historyEntryId, string userId, string header, string text, int timeoutMs, bool webOnly, List<string> deviceIds = null) =>
+            new OfflineMessageRecord
+            {
+                HistoryEntryId = historyEntryId,
+                UserId = userId,
+                Header = header,
+                Text = text,
+                TimeoutMs = timeoutMs,
+                WebOnly = webOnly,
+                WaitForUse = true,
+                DeviceIds = deviceIds ?? new List<string>()
+            };
+
+        private static DeliveryRecord PendingDelivery(string userId, string username) =>
+            new DeliveryRecord { UserId = userId, Username = username, Status = DeliveryStatus.Pending.ToString() };
+
         private List<string> ResolveSpecificUserIds(IEnumerable<string> specificUserIds, IEnumerable<string> specificGroupIds)
         {
             // Groups are expanded to their current member ids here, at send time - not when the
@@ -349,7 +438,8 @@ namespace EmbyCast.Plugin.Services
             IEnumerable<string> specificGroupIds,
             bool webOnly,
             MessageOrigin origin,
-            Func<User, string> textForUser)
+            Func<User, string> textForUser,
+            bool holdUnlessInUse = false)
         {
             var total = new SendOutcome();
             try
@@ -417,9 +507,9 @@ namespace EmbyCast.Plugin.Services
                 {
                     var outcome = mode == RecipientMode.Active
                         ? await SendAsync(header, group.Key, 0, RecipientMode.Active, null, origin,
-                            webOnly: webOnly, activeUserFilter: group.Value).ConfigureAwait(false)
+                            webOnly: webOnly, activeUserFilter: group.Value, holdUnlessInUse: holdUnlessInUse).ConfigureAwait(false)
                         : await SendAsync(header, group.Key, 0, RecipientMode.Specific, group.Value, origin,
-                            webOnly: webOnly).ConfigureAwait(false);
+                            webOnly: webOnly, holdUnlessInUse: holdUnlessInUse).ConfigureAwait(false);
 
                     total.Delivered += outcome.Delivered;
                     total.Pending += outcome.Pending;
@@ -449,9 +539,9 @@ namespace EmbyCast.Plugin.Services
             SendOutcome outcome)
         {
             var anyDelivered = false;
-            foreach (var session in sessions)
+            foreach (var device in GroupByDevice(sessions))
             {
-                if (await TrySendToSessionAsync(sessionManager, session.Id, command).ConfigureAwait(false))
+                if (await TrySendToDeviceAsync(sessionManager, device, command).ConfigureAwait(false))
                     anyDelivered = true;
             }
 
@@ -466,6 +556,76 @@ namespace EmbyCast.Plugin.Services
             });
         }
 
+        /// <summary>Groups sessions by device: some apps (e.g. Emby for Android TV, which shows up
+        /// as both "Emby for Android" and "AndroidTv") hold two sessions with the same DeviceId,
+        /// and sending to both shows the message twice on the same screen. Within a device the
+        /// most suitable session comes first (remote control supported, then most recently
+        /// active). Sessions without a DeviceId are kept on their own.</summary>
+        internal static IEnumerable<List<SessionInfo>> GroupByDevice(IEnumerable<SessionInfo> sessions)
+        {
+            return sessions
+                .Where(CanDisplayMessages)
+                .GroupBy(s => string.IsNullOrEmpty(s.DeviceId) ? "session:" + s.Id : "device:" + s.DeviceId, StringComparer.OrdinalIgnoreCase)
+                .Select(g => g
+                    .OrderByDescending(s => s.SupportsRemoteControl)
+                    .ThenByDescending(s => IsSharedTvSession(s))
+                    .ThenByDescending(s => s.LastActivityDate)
+                    .ToList());
+        }
+
+        /// <summary>False for sessions that can't show a message right now:
+        ///  - SupportsRemoteControl false: the app has no live connection to the server (e.g. a
+        ///    web tab that was put to sleep or closed, a browser whose connection is blocked, an
+        ///    Android app that was closed). Emby accepts the message without an error, but it
+        ///    never arrives - it used to be counted as delivered.
+        ///  - sessions that report their commands and don't list DisplayMessage (e.g. API clients
+        ///    like Seerr).</summary>
+        internal static bool CanDisplayMessages(SessionInfo session)
+        {
+            if (session == null || !session.SupportsRemoteControl) return false;
+            var commands = session.SupportedCommands;
+            return commands == null || commands.Length == 0
+                || commands.Any(c => string.Equals(c, "DisplayMessage", StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>On an Android TV device (e.g. Nvidia Shield) with both "Emby for Android TV"
+        /// and "Emby" installed, both apps register with the same DeviceId: "Emby" shows messages
+        /// sent to either session, "Emby for Android TV" only those sent to the "AndroidTv"
+        /// session (tested on a Shield). So that session reaches whichever app is open.</summary>
+        internal static bool IsSharedTvSession(SessionInfo session) =>
+            string.Equals(session.Client, "AndroidTv", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>The sessions to try for a message meant for the app behind sessionId: the
+        /// best session of the same device first (see GroupByDevice), then that session itself.</summary>
+        private static List<string> SessionsForSameDevice(ISessionManager sessionManager, string sessionId, string userId)
+        {
+            var live = (sessionManager.Sessions ?? Enumerable.Empty<SessionInfo>()).ToList();
+            var own = live.FirstOrDefault(s => s.Id == sessionId);
+            var ids = new List<string>();
+            if (own != null && !string.IsNullOrEmpty(own.DeviceId))
+            {
+                var sameDevice = live.Where(s => string.Equals(s.DeviceId, own.DeviceId, StringComparison.OrdinalIgnoreCase)
+                                                 && string.Equals(IdNormalization.Normalize(s.UserId), userId, StringComparison.OrdinalIgnoreCase));
+                foreach (var group in GroupByDevice(sameDevice))
+                    ids.AddRange(group.Select(s => s.Id));
+            }
+            // The session itself only if it can receive it now - otherwise the message stays kept
+            // (see DeliverOfflineQueueForUserAsync) instead of being sent into the void.
+            if (!ids.Contains(sessionId) && own != null && CanDisplayMessages(own)) ids.Add(sessionId);
+            return ids;
+        }
+
+        /// <summary>Shows the message once per device: tries the device's sessions in order and
+        /// stops at the first one that accepts it.</summary>
+        private async Task<bool> TrySendToDeviceAsync(ISessionManager sessionManager, List<SessionInfo> deviceSessions, MessageCommand command)
+        {
+            foreach (var session in deviceSessions)
+            {
+                if (await TrySendToSessionAsync(sessionManager, session.Id, command).ConfigureAwait(false)) return true;
+            }
+            return false;
+        }
+
         private async Task<bool> TrySendToSessionAsync(ISessionManager sessionManager, string sessionId, MessageCommand command)
         {
             try
@@ -475,7 +635,7 @@ namespace EmbyCast.Plugin.Services
             }
             catch (Exception ex)
             {
-                _logger.Debug("EmbyCast: failed to message session {0}: {1}", sessionId, ex.Message);
+                _logger.Warn("EmbyCast: failed to message session {0}: {1}: {2}", sessionId, ex.GetType().Name, ex.Message);
                 return false;
             }
         }
@@ -533,19 +693,28 @@ namespace EmbyCast.Plugin.Services
         /// MessageStore.RequeueOffline for the next login instead of being lost.</summary>
         public async Task DeliverOfflineQueueForUserAsync(string userId, string username, string sessionId, bool isWebSession)
         {
-            var pending = _store.TakePendingForUser(userId, isWebSession);
+            var sessionManager = _appHost.Resolve<ISessionManager>();
+            if (sessionManager == null) return;
+            var own = (sessionManager.Sessions ?? Enumerable.Empty<SessionInfo>()).FirstOrDefault(s => s.Id == sessionId);
+            var pending = _store.TakePendingForUser(userId, isWebSession, own?.DeviceId);
             if (pending.Count == 0) return;
 
             var undelivered = new List<OfflineMessageRecord>(pending);
             try
             {
-                var sessionManager = _appHost.Resolve<ISessionManager>();
-                if (sessionManager == null) return;
-
+                var previousWasPopup = false;
                 foreach (var message in pending)
                 {
-                    await TryDeliverOfflineMessageAsync(sessionManager, message, userId, username, sessionId, undelivered)
+                    var sessionIds = SessionsForSameDevice(sessionManager, sessionId, userId);
+                    // Several kept messages at once: a pop-up replaces the previous one right away
+                    // (only the last one would be seen), so they are shown one after the other.
+                    var isPopup = message.TimeoutMs > 0 || IsSharedTvSessionId(sessionManager, sessionIds.FirstOrDefault());
+                    if (previousWasPopup || (isPopup && message != pending[0]))
+                        await Task.Delay(PopupSpacing).ConfigureAwait(false);
+                    var before = undelivered.Count;
+                    await TryDeliverOfflineMessageAsync(sessionManager, message, userId, username, sessionIds, undelivered)
                         .ConfigureAwait(false);
+                    previousWasPopup = isPopup && undelivered.Count < before;
                 }
             }
             finally
@@ -559,9 +728,20 @@ namespace EmbyCast.Plugin.Services
             }
         }
 
+        /// <summary>Pause between kept messages shown one after the other as pop-ups - a bit
+        /// longer than the ~3.3 s the apps show one for.</summary>
+        private static readonly TimeSpan PopupSpacing = TimeSpan.FromSeconds(4.5);
+
+        private static bool IsSharedTvSessionId(ISessionManager sessionManager, string sessionId)
+        {
+            if (string.IsNullOrEmpty(sessionId)) return false;
+            var session = (sessionManager.Sessions ?? Enumerable.Empty<SessionInfo>()).FirstOrDefault(s => s.Id == sessionId);
+            return session != null && IsSharedTvSession(session);
+        }
+
         private async Task TryDeliverOfflineMessageAsync(
             ISessionManager sessionManager, OfflineMessageRecord message, string userId, string username,
-            string sessionId, List<OfflineMessageRecord> undelivered)
+            List<string> sessionIds, List<OfflineMessageRecord> undelivered)
         {
             try
             {
@@ -571,7 +751,20 @@ namespace EmbyCast.Plugin.Services
                     Text = message.Text,
                     TimeoutMs = message.TimeoutMs
                 };
-                await SendMessageToSessionAsync(sessionManager, sessionId, command).ConfigureAwait(false);
+                // First session that takes it wins (once per device - see SessionsForSameDevice).
+                Exception lastError = null;
+                var sent = false;
+                foreach (var sessionId in sessionIds)
+                {
+                    try
+                    {
+                        await SendMessageToSessionAsync(sessionManager, sessionId, command).ConfigureAwait(false);
+                        sent = true;
+                        break;
+                    }
+                    catch (Exception ex) { lastError = ex; }
+                }
+                if (!sent) throw lastError ?? new InvalidOperationException("no session");
                 // Counted as delivered as soon as the send itself succeeded - before the
                 // history update below, so a problem there can never cause a re-queue (and a
                 // duplicate delivery on the next login).

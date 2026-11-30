@@ -119,6 +119,38 @@ namespace EmbyCast.Plugin.Models
         /// News "Send only to web-browser sessions"). A login via a non-web client leaves it
         /// queued - see MessageStore.TakePendingForUser.</summary>
         public bool WebOnly { get; set; }
+        /// <summary>Held back although the user was online: the message would have been a short
+        /// pop-up (or gone to "Emby for Android TV", which shows everything as one) on an app
+        /// that wasn't clearly in use - a pop-up that appears while the app is in the background
+        /// is gone before anyone looks. Delivered as soon as one of the user's apps is clearly in
+        /// use (see ActivityTracker), or at their next login.</summary>
+        public bool WaitForUse { get; set; }
+        /// <summary>Only for these devices (SessionInfo.DeviceId) - empty = any device of the
+        /// user. Set when the message went out right away to some of the user's apps (e.g. as a
+        /// dialog to "Emby for Android") and is only kept for the ones that would have shown it as
+        /// a pop-up nobody looks at (e.g. "Emby for Android TV" in the background) - so the apps
+        /// that already have it don't get it twice.</summary>
+        public List<string> DeviceIds { get; set; } = new List<string>();
+    }
+
+    public static class WelcomeKinds
+    {
+        public const string Sent = "Sent";
+        public const string Marked = "Marked";
+    }
+
+    /// <summary>How a user ended up in StoreData.WelcomedUserIds - backs the per-user list in
+    /// the Welcome Message section.</summary>
+    public class WelcomeRecord
+    {
+        /// <summary>"Sent" (the welcome message was sent or is held for them - see
+        /// HistoryEntryId for whether it was shown) or "Marked" (marked as welcomed by the admin,
+        /// nothing was sent).</summary>
+        public string Kind { get; set; }
+        public DateTime AtUtc { get; set; } = DateTime.UtcNow;
+        /// <summary>History entry of the welcome send ("Sent" only) - its delivery status for
+        /// this user tells whether the message was shown or is still held.</summary>
+        public string HistoryEntryId { get; set; }
     }
 
     /// <summary>Point-in-time size breakdown of the persisted store file, for the "Geplante
@@ -182,6 +214,9 @@ namespace EmbyCast.Plugin.Models
         public List<OfflineMessageRecord> OfflineQueue { get; set; } = new List<OfflineMessageRecord>();
         public TimerJobState ActiveTimer { get; set; }
         public HashSet<string> WelcomedUserIds { get; set; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Details per welcomed user id (see WelcomeRecord). Ids welcomed by versions
+        /// before 1.4.0 have no record - shown as "welcomed" without details.</summary>
+        public Dictionary<string, WelcomeRecord> WelcomeRecords { get; set; } = new Dictionary<string, WelcomeRecord>(StringComparer.OrdinalIgnoreCase);
         /// <summary>Admin-defined named user groups - see UserGroup.</summary>
         public List<UserGroup> Groups { get; set; } = new List<UserGroup>();
         /// <summary>System Message entries - see SystemNotificationEntry.</summary>

@@ -108,6 +108,10 @@ namespace EmbyCast.Plugin.Storage
             data.WelcomedUserIds = new HashSet<string>(
                 (data.WelcomedUserIds ?? Enumerable.Empty<string>()).Where(id => id != null),
                 StringComparer.OrdinalIgnoreCase);
+            var records = new Dictionary<string, WelcomeRecord>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in data.WelcomeRecords ?? new Dictionary<string, WelcomeRecord>())
+                if (kv.Key != null && kv.Value != null && data.WelcomedUserIds.Contains(kv.Key)) records[kv.Key] = kv.Value;
+            data.WelcomeRecords = records;
 
             data.History.RemoveAll(h => h == null);
             foreach (var entry in data.History)
@@ -325,6 +329,25 @@ namespace EmbyCast.Plugin.Storage
             return _data.OfflineQueue.RemoveAll(o => o.HistoryEntryId != null && idSet.Contains(o.HistoryEntryId));
         }
 
+        /// <summary>Cancels the kept delivery of one history entry to one user - everyone else
+        /// still gets it. False if nothing was kept for that user any more (e.g. it was just
+        /// delivered).</summary>
+        public bool CancelDelivery(string historyEntryId, string userId)
+        {
+            lock (_lock)
+            {
+                var entry = _data.History.FirstOrDefault(h => h.Id == historyEntryId);
+                if (entry == null) return false;
+                var removed = _data.OfflineQueue.RemoveAll(o => o.HistoryEntryId == historyEntryId
+                                                               && string.Equals(o.UserId, userId, StringComparison.OrdinalIgnoreCase));
+                if (removed == 0) return false;
+                if (entry.Deliveries.TryGetValue(userId, out var delivery) && delivery.Status == DeliveryStatus.Pending.ToString())
+                    delivery.Status = DeliveryStatus.Cancelled.ToString();
+                Save();
+                return true;
+            }
+        }
+
         /// <summary>Dismisses a single history entry and cancels any of its deliveries that were
         /// still pending (queued for an offline user). Returns the number of pending deliveries
         /// that were cancelled, so the caller can tell the admin what actually happened.</summary>
@@ -480,18 +503,41 @@ namespace EmbyCast.Plugin.Storage
             }
         }
 
+        /// <summary>User ids that have at least one kept message waiting.</summary>
+        public HashSet<string> GetUsersWithPending()
+        {
+            lock (_lock)
+            {
+                return new HashSet<string>(_data.OfflineQueue.Select(o => o.UserId).Where(id => !string.IsNullOrEmpty(id)), StringComparer.OrdinalIgnoreCase);
+            }
+        }
+
+        /// <summary>Cheap check (no copy, no save) before anything else is done.</summary>
+        public bool HasPendingForUser(string userId, bool isWebSession, string deviceId)
+        {
+            lock (_lock)
+            {
+                return _data.OfflineQueue.Any(o => string.Equals(o.UserId, userId, StringComparison.OrdinalIgnoreCase)
+                                                   && (!o.WebOnly || isWebSession) && ForDevice(o, deviceId));
+            }
+        }
+
+        private static bool ForDevice(OfflineMessageRecord record, string deviceId) =>
+            record.DeviceIds == null || record.DeviceIds.Count == 0
+            || (!string.IsNullOrEmpty(deviceId) && record.DeviceIds.Contains(deviceId, StringComparer.OrdinalIgnoreCase));
+
         /// <summary>Takes (removes and returns) every queued message for this user that this
-        /// login is actually allowed to deliver: everything not flagged WebOnly, plus - only if
+        /// session is actually allowed to deliver: everything not flagged WebOnly, plus - only if
         /// isWebSession is true - the WebOnly ones too. A WebOnly message left un-matched here
         /// (e.g. the user logged in via a phone/TV app) simply stays in the queue for a future,
-        /// more suitable login, rather than being consumed and lost.</summary>
-        public List<OfflineMessageRecord> TakePendingForUser(string userId, bool isWebSession)
+        /// more suitable session, rather than being consumed and lost.</summary>
+        public List<OfflineMessageRecord> TakePendingForUser(string userId, bool isWebSession, string deviceId)
         {
             lock (_lock)
             {
                 var pending = _data.OfflineQueue
                     .Where(o => string.Equals(o.UserId, userId, StringComparison.OrdinalIgnoreCase)
-                                && (!o.WebOnly || isWebSession))
+                                && (!o.WebOnly || isWebSession) && ForDevice(o, deviceId))
                     .ToList();
                 if (pending.Count > 0)
                 {
@@ -575,6 +621,9 @@ namespace EmbyCast.Plugin.Storage
                 string username = record.UserId;
                 if (entry.Deliveries.TryGetValue(record.UserId, out var existing) && !string.IsNullOrEmpty(existing.Username))
                     username = existing.Username;
+                // A copy kept for some devices only, while the user already got the message on
+                // another one: they still count as delivered.
+                if (existing != null && existing.Status == DeliveryStatus.Delivered.ToString()) continue;
 
                 entry.Deliveries[record.UserId] = new DeliveryRecord
                 {
@@ -730,8 +779,21 @@ namespace EmbyCast.Plugin.Storage
             lock (_lock)
             {
                 if (!_data.WelcomedUserIds.Add(userId)) return false;
+                _data.WelcomeRecords[userId] = new WelcomeRecord { Kind = WelcomeKinds.Sent };
                 Save();
                 return true;
+            }
+        }
+
+        /// <summary>Links the welcome send to a TryMarkWelcomed() claim, so the per-user list can
+        /// show whether it was shown or is still held.</summary>
+        public void SetWelcomeHistory(string userId, string historyEntryId)
+        {
+            lock (_lock)
+            {
+                if (!_data.WelcomeRecords.TryGetValue(userId, out var record)) return;
+                record.HistoryEntryId = historyEntryId;
+                Save();
             }
         }
 
@@ -740,8 +802,94 @@ namespace EmbyCast.Plugin.Storage
         {
             lock (_lock)
             {
+                _data.WelcomeRecords.Remove(userId);
                 if (_data.WelcomedUserIds.Remove(userId)) Save();
             }
+        }
+
+        /// <summary>One row of the per-user welcome list (see GetWelcomeStates).</summary>
+        public class WelcomeState
+        {
+            public string UserId { get; set; }
+            /// <summary>"Shown", "Held", "Sent" (shown status unknown - history entry gone),
+            /// "Marked", "Welcomed" (no details - welcomed before 1.4.0) or "None".</summary>
+            public string Status { get; set; }
+            public DateTime? AtUtc { get; set; }
+        }
+
+        /// <summary>Welcome status of each given (normalized) user id.</summary>
+        public List<WelcomeState> GetWelcomeStates(IEnumerable<string> userIds)
+        {
+            lock (_lock)
+            {
+                var result = new List<WelcomeState>();
+                foreach (var id in userIds ?? Enumerable.Empty<string>())
+                {
+                    var state = new WelcomeState { UserId = id, Status = "None" };
+                    if (_data.WelcomedUserIds.Contains(id))
+                    {
+                        state.Status = "Welcomed";
+                        if (_data.WelcomeRecords.TryGetValue(id, out var record))
+                        {
+                            state.AtUtc = record.AtUtc;
+                            if (record.Kind == WelcomeKinds.Marked) state.Status = "Marked";
+                            else
+                            {
+                                state.Status = "Sent";
+                                var entry = string.IsNullOrEmpty(record.HistoryEntryId) ? null : _data.History.FirstOrDefault(h => h.Id == record.HistoryEntryId);
+                                if (entry != null && entry.Deliveries.TryGetValue(id, out var delivery))
+                                {
+                                    if (delivery.Status == DeliveryStatus.Delivered.ToString()) state.Status = "Shown";
+                                    else if (delivery.Status == DeliveryStatus.Pending.ToString()) state.Status = "Held";
+                                }
+                            }
+                        }
+                    }
+                    result.Add(state);
+                }
+                return result;
+            }
+        }
+
+        /// <summary>Marks one user as welcomed without sending anything ("Mark as welcomed" in
+        /// the per-user list). False if they already were.</summary>
+        public bool MarkWelcomedSingle(string userId)
+        {
+            lock (_lock)
+            {
+                if (!_data.WelcomedUserIds.Add(userId)) return false;
+                _data.WelcomeRecords[userId] = new WelcomeRecord { Kind = WelcomeKinds.Marked };
+                Save();
+                return true;
+            }
+        }
+
+        /// <summary>"Reset" in the per-user list: the user gets the welcome message again at
+        /// their next login. A welcome message still held for them is dropped (its history
+        /// delivery becomes Expired) - otherwise they would see it twice. False if they weren't
+        /// marked.</summary>
+        public bool ResetWelcomedSingle(string userId)
+        {
+            lock (_lock)
+            {
+                if (!_data.WelcomedUserIds.Remove(userId)) return false;
+                if (_data.WelcomeRecords.TryGetValue(userId, out var record) && !string.IsNullOrEmpty(record.HistoryEntryId))
+                    DropQueuedWelcome(userId, record.HistoryEntryId);
+                _data.WelcomeRecords.Remove(userId);
+                Save();
+                return true;
+            }
+        }
+
+        // Caller holds _lock and saves.
+        private void DropQueuedWelcome(string userId, string historyEntryId)
+        {
+            var removed = _data.OfflineQueue.RemoveAll(o => o.HistoryEntryId == historyEntryId
+                                                           && string.Equals(o.UserId, userId, StringComparison.OrdinalIgnoreCase));
+            if (removed == 0) return;
+            var entry = _data.History.FirstOrDefault(h => h.Id == historyEntryId);
+            if (entry != null && entry.Deliveries.TryGetValue(userId, out var delivery))
+                delivery.Status = DeliveryStatus.Expired.ToString();
         }
 
         // ---------------------------------------------------------------
@@ -802,6 +950,8 @@ namespace EmbyCast.Plugin.Storage
                 }
 
                 report.Welcomed = _data.WelcomedUserIds.RemoveWhere(x => SameUser(x, id)) > 0;
+                foreach (var key in _data.WelcomeRecords.Keys.Where(x => SameUser(x, id)).ToList())
+                    _data.WelcomeRecords.Remove(key);
 
                 var queued = _data.OfflineQueue.Where(o => SameUser(o.UserId, id)).ToList();
                 foreach (var record in queued)
@@ -905,7 +1055,9 @@ namespace EmbyCast.Plugin.Storage
                 foreach (var id in userIds ?? Enumerable.Empty<string>())
                 {
                     if (string.IsNullOrWhiteSpace(id)) continue;
-                    if (_data.WelcomedUserIds.Add(id)) count++;
+                    if (!_data.WelcomedUserIds.Add(id)) continue;
+                    _data.WelcomeRecords[id] = new WelcomeRecord { Kind = WelcomeKinds.Marked };
+                    count++;
                 }
                 // Record this run unconditionally - even a 0-count run (everyone was already
                 // marked) still confirms to the admin that the action actually happened just
@@ -932,6 +1084,9 @@ namespace EmbyCast.Plugin.Storage
             lock (_lock)
             {
                 var count = _data.WelcomedUserIds.Count;
+                foreach (var kv in _data.WelcomeRecords)
+                    if (!string.IsNullOrEmpty(kv.Value.HistoryEntryId)) DropQueuedWelcome(kv.Key, kv.Value.HistoryEntryId);
+                _data.WelcomeRecords.Clear();
                 if (count > 0) _data.WelcomedUserIds.Clear();
                 // Record this run unconditionally - even a 0-count run (list was already empty)
                 // still confirms to the admin that the action actually happened just now, same

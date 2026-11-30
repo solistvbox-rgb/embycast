@@ -30,7 +30,8 @@ and with a built-in self-updater.
 - **Media news** — auto-generated "what's new" digests from your libraries, sendable on demand
   or on a weekly schedule. Each recipient only sees titles from libraries they have access to.
   Optionally sent to web-browser sessions only.
-- **Welcome message** for first-time logins.
+- **Welcome message** for first-time logins, with a per-user list showing who has already been
+  welcomed - reset or mark single users, or all at once.
 - **System Message** — Emby server events (logins, failed logins, playback, new media, failed
   scheduled tasks, plugin updates, backups and more) as a dialog or short pop-up on the active
   sessions of the administrators you choose. User events can be limited to selected users &
@@ -40,12 +41,20 @@ and with a built-in self-updater.
 - **Offline delivery** — messages for users who are not online are kept and delivered at their
   next login. Can be switched off; kept messages expire after a configurable number of days.
   Countdown and system messages are never kept.
+- **No more missed pop-ups** — Emby apps don't tell the server whether they are in the
+  foreground or background. A short pop-up (and every message to "Emby for Android TV", which shows all
+  messages as pop-ups) is therefore only shown right away if the app is clearly in use -
+  something is playing, the user is clicking around, or just marked something as watched /
+  favorite or rated it. Otherwise it is kept and shown as soon as that happens, or at the next
+  login. Dialogs to all other apps go out right away, they stay on screen until "Got it" is
+  pressed. Sessions without a live connection to the server (e.g. a browser tab that was put to
+  sleep) are skipped instead of being counted as delivered.
 - **User groups** — save named, reusable recipient groups from your user list, then pick them
   alongside individual users anywhere recipients are selected. Membership is resolved at send
   time, so editing a group later also applies to any already-created scheduled message or timer
   that still references it.
 - **Status & history** view of every sent message with per-user delivery status (delivered,
-  pending, failed, expired).
+  kept, failed, expired, cancelled). Kept deliveries can be cancelled per user.
 - **Scheduled cleanup** — undelivered messages and old history entries are removed
   automatically. Users deleted in Emby are also removed from groups, schedules and recipients.
 - **Settings** — how much EmbyCast writes to the Emby server log, offline delivery on/off, beta

@@ -390,8 +390,29 @@ namespace EmbyCast.Plugin.Api
     public class GetUnmarkExistingWelcomedStatus : IReturn<object> { }
 
     [Authenticated(Roles = "Admin")]
+    [Route("/EmbyCast/Welcome/Users", "GET", Summary = "Welcome status of every Emby user: Shown, Held (kept until the app is in use), Sent (shown status unknown), Marked (marked as welcomed, nothing sent), Welcomed (welcomed before 1.4.0, no details) or None")]
+    public class GetWelcomeUsers : IReturn<object> { }
+
+    [Authenticated(Roles = "Admin")]
+    [Route("/EmbyCast/Welcome/User", "POST", Summary = "Per-user welcome action: Action \"Reset\" (gets the welcome message again at the next login) or \"Mark\" (marked as welcomed without sending anything)")]
+    public class SetWelcomeUser : IReturn<object>
+    {
+        public string UserId { get; set; }
+        /// <summary>"Reset" | "Mark"</summary>
+        public string Action { get; set; }
+    }
+
+    [Authenticated(Roles = "Admin")]
     [Route("/EmbyCast/History", "GET", Summary = "List sent-message history with delivery status")]
     public class GetHistory : IReturn<List<HistoryEntry>> { }
+
+    [Authenticated(Roles = "Admin")]
+    [Route("/EmbyCast/History/{Id}/Users/{UserId}", "DELETE", Summary = "Cancel the kept delivery of a history entry to one user - everyone else still gets it")]
+    public class CancelHistoryDelivery : IReturn<object>
+    {
+        public string Id { get; set; }
+        public string UserId { get; set; }
+    }
 
     [Authenticated(Roles = "Admin")]
     [Route("/EmbyCast/History/{Id}", "DELETE", Summary = "Dismiss a history entry")]
@@ -675,7 +696,8 @@ namespace EmbyCast.Plugin.Api
                 return new SendResultDto { Error = InvalidModeError(request.RecipientMode) };
             var outcome = await P.Delivery.SendAsync(
                 request.Header, TruncateText(request.Text, MaxMessageTextLength), request.TimeoutMs, mode, request.UserIds, MessageOrigin.Instant,
-                specificGroupIds: request.GroupIds
+                specificGroupIds: request.GroupIds,
+                holdUnlessInUse: true
             ).ConfigureAwait(false);
             return ToDto(outcome);
         }
@@ -851,7 +873,7 @@ namespace EmbyCast.Plugin.Api
                 {
                     var own = digest.FilterForUser(user);
                     return own.IsEmpty ? null : P.MediaNews.ToMessageText(own, language);
-                }).ConfigureAwait(false);
+                }, holdUnlessInUse: true).ConfigureAwait(false);
 
             result.SendOutcome = outcome;
             // Series and Episodes are independent (both, either, or neither can be requested),
@@ -1222,7 +1244,7 @@ namespace EmbyCast.Plugin.Api
 
             var outcome = await P.SystemMessages.DeliverAsync(entry, title, "", description, null).ConfigureAwait(false);
             if (outcome.Error != null) return new { Error = outcome.Error };
-            return new { Success = true, Delivered = outcome.Delivered };
+            return new { Success = true, Delivered = outcome.Delivered, Failed = outcome.Failed };
         }
 
         // ---- Welcome message: save Enabled/Header/Text ------------------------
@@ -1293,6 +1315,37 @@ namespace EmbyCast.Plugin.Api
             return new { Success = true, Count = count, LastRunUtc = lastRunUtc, WasEnabled = wasEnabled };
         }
 
+        public object Get(GetWelcomeUsers request)
+        {
+            var userManager = P.ApplicationHost.Resolve<IUserManager>();
+            var users = UserLookup.GetAllUsers(userManager)
+                .Select(u => new { Id = IdNormalization.Normalize(u.Id), u.Name })
+                .Where(u => !string.IsNullOrEmpty(u.Id))
+                .GroupBy(u => u.Id, StringComparer.OrdinalIgnoreCase).Select(g => g.First())
+                .OrderBy(u => u.Name, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+            var states = P.Store.GetWelcomeStates(users.Select(u => u.Id))
+                .ToDictionary(s => s.UserId, StringComparer.OrdinalIgnoreCase);
+            return users.Select(u => new
+            {
+                UserId = u.Id,
+                u.Name,
+                states[u.Id].Status,
+                states[u.Id].AtUtc
+            }).ToList();
+        }
+
+        public object Post(SetWelcomeUser request)
+        {
+            var id = IdNormalization.Normalize(request.UserId);
+            if (string.IsNullOrEmpty(id)) return new { Error = "UserId is required." };
+            if (string.Equals(request.Action, "Reset", StringComparison.OrdinalIgnoreCase))
+                return new { Success = true, Changed = P.Store.ResetWelcomedSingle(id) };
+            if (string.Equals(request.Action, "Mark", StringComparison.OrdinalIgnoreCase))
+                return new { Success = true, Changed = P.Store.MarkWelcomedSingle(id) };
+            return new { Error = "Unknown action (expected Reset or Mark)." };
+        }
+
         // Deliberately separate from the POST above: this only reads back the last-run info (for
         // the persistent dashboard hint, shown again on every page load) without performing the
         // reset action itself - same "read vs. do" split as GetMarkExistingUsersWelcomedStatus.
@@ -1303,6 +1356,12 @@ namespace EmbyCast.Plugin.Api
         }
 
         public object Get(GetHistory request) => P.Store.GetHistory();
+
+        public object Delete(CancelHistoryDelivery request)
+        {
+            var ok = P.Store.CancelDelivery(request.Id, IdNormalization.Normalize(request.UserId) ?? request.UserId);
+            return new { Success = ok };
+        }
 
         public object Delete(DismissHistory request)
         {

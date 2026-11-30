@@ -180,7 +180,8 @@ namespace EmbyCast.Plugin.Services
                         scheduled.SpecificUserIds,
                         MessageOrigin.Scheduled,
                         scheduled.SendAtUtc,
-                        specificGroupIds: scheduled.SpecificGroupIds
+                        specificGroupIds: scheduled.SpecificGroupIds,
+                        holdUnlessInUse: true
                     ).ConfigureAwait(false);
                 }
                 catch (Exception ex)
