@@ -3,3 +3,9 @@ bin/
 obj/
 *.user
 .vs/
+
+# Environment files (secrets)
+.env
+.env.*
+!.env.example
+!.env.template
